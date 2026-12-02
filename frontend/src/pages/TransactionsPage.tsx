@@ -17,6 +17,7 @@ import {
   type TransactionEdit,
 } from "../components/EditTransactionModal";
 import { LinkTransferModal } from "../components/LinkTransferModal";
+import { MobileDayHeader } from "../components/MobileDayHeader";
 import { MobileTransactionRow } from "../components/MobileTransactionRow";
 import { TransferSuggestionsBanner } from "../components/TransferSuggestionsBanner";
 import { UnassignedTransactionsIsland } from "../components/UnassignedTransactionsIsland";
@@ -307,6 +308,20 @@ export function TransactionsPage() {
     setSelectedIds(allLoadedSelected ? new Set() : new Set(allTxns.map((t) => t.id)));
   }
 
+  // Mirrors the select-all checkbox: a fully selected day clears, anything
+  // less fills the day in, so a partial day never needs two taps.
+  function toggleSelectDay(dayTxns: Transaction[]) {
+    setSelectedIds((prev) => {
+      const next = new Set(prev);
+      const wholeDaySelected = dayTxns.every((t) => next.has(t.id));
+      for (const t of dayTxns) {
+        if (wholeDaySelected) next.delete(t.id);
+        else next.add(t.id);
+      }
+      return next;
+    });
+  }
+
   const selectedTransactions = allTxns.filter((t) => selectedIds.has(t.id));
 
   const accountById = Object.fromEntries(accounts.map((a) => [a.id, a]));
@@ -531,9 +546,13 @@ export function TransactionsPage() {
           <div className="md:hidden">
             {dateGroups.map((group) => (
               <div key={group.date}>
-                <div className="px-4 py-2 text-xs font-semibold uppercase text-stone-500 dark:text-stone-400 bg-stone-50 dark:bg-stone-800/50">
-                  {formatDateHeading(group.date)}
-                </div>
+                <MobileDayHeader
+                  heading={formatDateHeading(group.date)}
+                  selectionMode={selectionMode}
+                  allSelected={group.txns.every((t) => selectedIds.has(t.id))}
+                  someSelected={group.txns.some((t) => selectedIds.has(t.id))}
+                  onToggleSelectDay={() => toggleSelectDay(group.txns)}
+                />
                 {group.txns.map((t) => {
                   const account = accountById[t.account_id];
                   const cat = t.category_id !== null ? categoryById[t.category_id] : null;
