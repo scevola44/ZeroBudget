@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.15.0-beta.10](https://github.com/scevola44/ZeroBudget/compare/v0.14.1-beta.10...v0.15.0-beta.10) (2026-12-05)
+
+
+### Features
+
+* **api:** identify ZeroBudget in the health check ([#162](https://github.com/scevola44/ZeroBudget/issues/162)) ([478e962](https://github.com/scevola44/ZeroBudget/commit/478e9629c6aef1a2d5279f2b4253f068c2f1e491))
+* select a whole day of transactions by tapping its header ([#165](https://github.com/scevola44/ZeroBudget/issues/165)) ([835d944](https://github.com/scevola44/ZeroBudget/commit/835d94422292a046a4feabb204eb1bd03739d606))
+
 ## [0.14.1-beta.10](https://github.com/scevola44/ZeroBudget/compare/v0.14.0-beta.10...v0.14.1-beta.10) (2026-10-01)
 
 
