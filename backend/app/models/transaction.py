@@ -29,8 +29,18 @@ class Transaction(Base):
     # exactly like any other uncategorized inflow — this only changes what the
     # "Unassigned" filter shows.
     is_ready_to_assign: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    # Whether the user has reviewed this row (YNAB's "cleared"). Orthogonal to
+    # category_id/is_ready_to_assign: a payee rule or bank sync can already
+    # have filled in a category, but that's a guess until the user confirms
+    # it — this is the flag that distinguishes "pre-populated" from "handled".
+    cleared: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True)
     date: Mapped[date] = mapped_column(Date, nullable=False, index=True)
-    payee: Mapped[str] = mapped_column(String(255), nullable=False, default="")
+    # Nullable: no payee typed/matched. Resolved to a Payee row on write via
+    # services.payees.resolve_payee — see that module for why this isn't a
+    # free-text column.
+    payee_id: Mapped[int | None] = mapped_column(
+        ForeignKey("payees.id", ondelete="SET NULL"), index=True, nullable=True
+    )
     memo: Mapped[str] = mapped_column(String(500), nullable=False, default="")
     # Signed integer cents. Positive = inflow, negative = outflow.
     amount_cents: Mapped[int] = mapped_column(BigInteger, nullable=False)
@@ -54,3 +64,8 @@ class Transaction(Base):
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), server_default=func.now(), nullable=False
     )
+
+    @property
+    def is_bank_imported(self) -> bool:
+        """The bank is the source of truth for this row's amount and existence."""
+        return self.external_transaction_id is not None

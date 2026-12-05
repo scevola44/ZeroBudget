@@ -3,7 +3,7 @@ from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
-from app.models.scope import PERSONAL, Scope
+from app.schemas.base import ResponseModel
 
 GoalKind = Literal["monthly", "yearly", "target_date"]
 
@@ -38,13 +38,13 @@ def _validate_goal_combo(
 class CategoryGroupCreate(BaseModel):
     name: str = Field(min_length=1, max_length=120)
     sort_order: int = 0
-    scope: Scope = PERSONAL
+    scope_id: int
 
 
 class CategoryGroupUpdate(BaseModel):
     name: str | None = Field(default=None, min_length=1, max_length=120)
     sort_order: int | None = None
-    scope: Scope | None = None
+    scope_id: int | None = None
 
 
 class CategoryCreate(BaseModel):
@@ -91,13 +91,13 @@ class CategoryResponse(BaseModel):
     goal_target_month: date | None
 
 
-class CategoryGroupResponse(BaseModel):
+class CategoryGroupResponse(ResponseModel):
     model_config = ConfigDict(from_attributes=True)
 
     id: int
     name: str
     sort_order: int
-    scope: Scope
+    scope_id: int
     categories: list[CategoryResponse] = []
 
 

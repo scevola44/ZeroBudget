@@ -2,23 +2,15 @@ import { useEffect, useState } from "react";
 import { Link, useParams } from "react-router-dom";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 
-import { api } from "../api/client";
-import type { Account, CategoryGroup, Transaction, Transfer } from "../api/types";
+import { type Account, api, type BudgetMonth, type CategoryGroup, categorySelectValue, currentMonth, formatCents, parseAmountToCents, parseCategorySelectValue, partitionSuggested, READY_TO_ASSIGN_OPTION_VALUE, todayISO, type Transaction, type TransactionPage, type Transfer, TRANSFER_OPTION_PREFIX, transferTargetId } from "@zerobudget/core";
+import type { CategoryBudgetInfo } from "../components/CategoryPicker";
 import {
   EditTransactionModal,
   type TransactionEdit,
 } from "../components/EditTransactionModal";
 import { LinkTransferModal } from "../components/LinkTransferModal";
+import { PayeeAutocomplete } from "../components/PayeeAutocomplete";
 import { ScopeChip } from "../components/ScopeChip";
-import { partitionSuggested } from "../lib/categorySuggestions";
-import { todayISO } from "../lib/dates";
-import { formatCents, parseAmountToCents } from "../lib/money";
-import {
-  READY_TO_ASSIGN_OPTION_VALUE,
-  categorySelectValue,
-  parseCategorySelectValue,
-} from "../lib/readyToAssignOption";
-import { TRANSFER_OPTION_PREFIX, transferTargetId } from "../lib/transferOption";
 import { useDebouncedValue } from "../lib/useDebouncedValue";
 
 export function AccountDetailPage() {
@@ -34,7 +26,8 @@ export function AccountDetailPage() {
 
   const txnsQuery = useQuery<Transaction[]>({
     queryKey: ["transactions", accountId],
-    queryFn: () => api<Transaction[]>(`/api/transactions?account_id=${accountId}`),
+    queryFn: async () =>
+      (await api<TransactionPage>(`/api/transactions?account_id=${accountId}`)).items,
     enabled: Number.isFinite(accountId),
   });
 
@@ -43,14 +36,26 @@ export function AccountDetailPage() {
     queryFn: () => api<CategoryGroup[]>("/api/category-groups"),
   });
 
+  // Powers the category picker's remaining-budget pill — always the
+  // currently active month, regardless of the transaction's own date.
+  const budgetQuery = useQuery<BudgetMonth>({
+    queryKey: ["budget", currentMonth()],
+    queryFn: () => api<BudgetMonth>(`/api/budget/${currentMonth()}`),
+  });
+  const budgetByCategoryId = new Map<number, CategoryBudgetInfo>(
+    budgetQuery.data?.groups.flatMap((g) =>
+      g.categories.map((c) => [c.id, { assigned_cents: c.assigned_cents, balance_cents: c.balance_cents }] as const),
+    ) ?? [],
+  );
+
   // Categories visible in the dropdown are only those whose group scope
   // matches the account's scope — otherwise the backend rejects with 422.
   const flatCategories =
     groupsQuery.data?.flatMap((g) =>
-      g.categories.map((c) => ({ ...c, groupName: g.name, groupScope: g.scope })),
+      g.categories.map((c) => ({ ...c, groupId: g.id, groupName: g.name, groupScopeId: g.scope_id })),
     ) ?? [];
   const eligibleCategories = account
-    ? flatCategories.filter((c) => c.groupScope === account.scope)
+    ? flatCategories.filter((c) => c.groupScopeId === account.scope_id)
     : flatCategories;
 
   const [date, setDate] = useState(todayISO);
@@ -291,7 +296,7 @@ export function AccountDetailPage() {
           <h1 className="text-2xl font-semibold">
             {account ? account.name : "Account"}
           </h1>
-          {account && <ScopeChip scope={account.scope} />}
+          {account && <ScopeChip scopeId={account.scope_id} />}
         </div>
         <Link
           to="/accounts"
@@ -371,12 +376,7 @@ export function AccountDetailPage() {
         </div>
         <div className="space-y-1 md:col-span-2">
           <label className="text-sm font-medium text-stone-700 dark:text-stone-300">Payee</label>
-          <input
-            value={payee}
-            onChange={(e) => setPayee(e.target.value)}
-            placeholder="e.g. Supermarket"
-            className="w-full border border-stone-300 dark:border-stone-600 bg-transparent dark:bg-stone-900 rounded-lg px-3 py-2"
-          />
+          <PayeeAutocomplete value={payee} onChange={setPayee} />
         </div>
         <div className="space-y-1 md:col-span-2">
           <label className="text-sm font-medium text-stone-700 dark:text-stone-300">Category</label>
@@ -617,6 +617,7 @@ export function AccountDetailPage() {
         <EditTransactionModal
           transaction={editingTransaction}
           categories={eligibleCategories}
+          budgetByCategoryId={budgetByCategoryId}
           peerAccount={peerAccountOf(editingTransaction) ?? null}
           transferTargets={transferTargets}
           isOpen={true}

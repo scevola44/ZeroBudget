@@ -16,16 +16,14 @@ import {
 import { useSortable } from "@dnd-kit/sortable";
 import { CSS } from "@dnd-kit/utilities";
 
-import { api } from "../api/client";
-import { type Category, type CategoryGroup, type GoalKind, type YnabImportRow, type YnabImportResponse, type Scope } from "../api/types";
+import { api, type Category, type CategoryGroup, formatGoal, type GoalKind, parseAmountToCents, useScopes, type YnabImportResponse, type YnabImportRow } from "@zerobudget/core";
 import { DragHandle } from "../components/DragHandle";
 import { ScopeChip } from "../components/ScopeChip";
+import { ScopeSelect } from "../components/ScopeSelect";
 import { EditGroupModal } from "../components/EditGroupModal";
 import { DeleteGroupConfirmModal } from "../components/DeleteGroupConfirmModal";
 import { DeleteCategoryConfirmModal } from "../components/DeleteCategoryConfirmModal";
 import { YnabImportModal } from "./YnabImportModal";
-import { formatGoal } from "../lib/goal";
-import { parseAmountToCents } from "../lib/money";
 
 function SortableGroupHeader({
   group,
@@ -36,10 +34,11 @@ function SortableGroupHeader({
   onEditClick: () => void;
   onDeleteClick: () => void;
 }) {
-  const { attributes, listeners, isDragging } = useSortable({ id: `group-${group.id}` });
+  const { attributes, listeners, isDragging, setNodeRef } = useSortable({ id: `group-${group.id}` });
 
   return (
     <header
+      ref={setNodeRef}
       {...attributes}
       className={`px-5 py-3 bg-stone-50 dark:bg-stone-800 border-b border-stone-200 dark:border-stone-700 text-sm font-semibold text-stone-700 dark:text-stone-200 flex items-center gap-2 transition-opacity ${
         isDragging ? "opacity-50" : ""
@@ -47,7 +46,7 @@ function SortableGroupHeader({
     >
       <DragHandle listeners={listeners} />
       <span className="flex-1">{group.name}</span>
-      <ScopeChip scope={group.scope} />
+      <ScopeChip scopeId={group.scope_id} />
       <button
         type="button"
         onClick={onEditClick}
@@ -76,6 +75,8 @@ function SortableCategoryItem({
   category,
   isEditing,
   editingDraft,
+  groupOptions,
+  editError,
   onEditStart,
   onDraftChange,
   onEditSave,
@@ -85,19 +86,21 @@ function SortableCategoryItem({
   category: Category;
   isEditing: boolean;
   editingDraft: NewCategoryDraft;
+  groupOptions: CategoryGroup[];
+  editError: string | null;
   onEditStart: () => void;
   onDraftChange: (patch: Partial<NewCategoryDraft>) => void;
   onEditSave: () => void;
   onEditCancel: () => void;
   onDeleteClick: () => void;
 }) {
-  const { attributes, listeners, isDragging, transform } = useSortable({
+  const { attributes, listeners, isDragging, transform, transition, setNodeRef } = useSortable({
     id: `category-${category.id}`,
   });
   const style = {
     transform: CSS.Transform.toString(transform),
+    transition: transition ?? "opacity 200ms ease",
     opacity: isDragging ? 0.5 : 1,
-    transition: "opacity 200ms ease",
   };
 
   const needsMonth = editingDraft.kind === "target_date";
@@ -111,6 +114,7 @@ function SortableCategoryItem({
 
   return (
     <li
+      ref={setNodeRef}
       {...attributes}
       style={style}
       className="px-5 py-2 border-t border-stone-100 dark:border-stone-800 first:border-t-0 text-sm flex items-start gap-2"
@@ -120,7 +124,7 @@ function SortableCategoryItem({
       </div>
       {isEditing ? (
         <form
-          className="flex-1 grid grid-cols-1 sm:grid-cols-[1fr_auto_auto_auto] gap-2 items-center"
+          className="flex-1 flex flex-col gap-2"
           onSubmit={(e) => {
             e.preventDefault();
             if (canSave) onEditSave();
@@ -129,60 +133,85 @@ function SortableCategoryItem({
             if (e.key === "Escape") onEditCancel();
           }}
         >
-          <input
-            autoFocus
-            value={editingDraft.name}
-            onChange={(e) => onDraftChange({ name: e.target.value })}
-            placeholder="Category name"
-            className="h-9 border border-stone-300 dark:border-stone-600 bg-transparent dark:bg-stone-900 rounded-lg px-3 py-1.5 focus:outline-none focus:ring-2 focus:ring-indigo-500"
-          />
-          <div className="relative">
-            <select
-              value={editingDraft.kind}
-              onChange={(e) => onDraftChange({ kind: e.target.value as GoalKind })}
-              className="h-9 w-full appearance-none border border-stone-300 dark:border-stone-600 bg-transparent dark:bg-stone-900 rounded-lg pl-2 pr-6 text-sm"
-            >
-              <option value="monthly">Monthly</option>
-              <option value="yearly">Yearly</option>
-              <option value="target_date">By a specific month</option>
-            </select>
-            <div className="pointer-events-none absolute inset-y-0 right-1 flex items-center text-stone-400 dark:text-stone-500">
-              <svg className="h-4 w-4" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round">
-                <path d="M4 6l4 4 4-4" />
-              </svg>
+          <div className="grid grid-cols-1 sm:grid-cols-[1fr_auto_auto_auto] gap-2 items-center">
+            <input
+              autoFocus
+              value={editingDraft.name}
+              onChange={(e) => onDraftChange({ name: e.target.value })}
+              placeholder="Category name"
+              className="h-9 border border-stone-300 dark:border-stone-600 bg-transparent dark:bg-stone-900 rounded-lg px-3 py-1.5 focus:outline-none focus:ring-2 focus:ring-indigo-500"
+            />
+            <div className="relative">
+              <select
+                value={editingDraft.kind}
+                onChange={(e) => onDraftChange({ kind: e.target.value as GoalKind })}
+                className="h-9 w-full appearance-none border border-stone-300 dark:border-stone-600 bg-transparent dark:bg-stone-900 rounded-lg pl-2 pr-6 text-sm"
+              >
+                <option value="monthly">Monthly</option>
+                <option value="yearly">Yearly</option>
+                <option value="target_date">By a specific month</option>
+              </select>
+              <div className="pointer-events-none absolute inset-y-0 right-1 flex items-center text-stone-400 dark:text-stone-500">
+                <svg className="h-4 w-4" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round">
+                  <path d="M4 6l4 4 4-4" />
+                </svg>
+              </div>
+            </div>
+            <input
+              value={editingDraft.amount}
+              onChange={(e) => onDraftChange({ amount: e.target.value })}
+              inputMode="decimal"
+              placeholder="Amount"
+              className="h-9 w-28 border border-stone-300 dark:border-stone-600 bg-transparent dark:bg-stone-900 rounded-lg px-3 py-1.5 tabular-nums"
+            />
+            {needsMonth && (
+              <input
+                type="month"
+                value={editingDraft.targetMonth}
+                onChange={(e) => onDraftChange({ targetMonth: e.target.value })}
+                className="h-9 border border-stone-300 dark:border-stone-600 bg-transparent dark:bg-stone-900 rounded-lg px-3 py-1.5"
+              />
+            )}
+          </div>
+          <div className="flex flex-wrap items-center gap-2">
+            <div className="relative">
+              <select
+                value={editingDraft.groupId}
+                onChange={(e) => onDraftChange({ groupId: Number(e.target.value) })}
+                className="h-9 appearance-none border border-stone-300 dark:border-stone-600 bg-transparent dark:bg-stone-900 rounded-lg pl-2 pr-6 text-sm"
+              >
+                {groupOptions.map((g) => (
+                  <option key={g.id} value={g.id}>
+                    {g.name}
+                  </option>
+                ))}
+              </select>
+              <div className="pointer-events-none absolute inset-y-0 right-1 flex items-center text-stone-400 dark:text-stone-500">
+                <svg className="h-4 w-4" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round">
+                  <path d="M4 6l4 4 4-4" />
+                </svg>
+              </div>
+            </div>
+            <div className="flex gap-1">
+              <button
+                type="submit"
+                disabled={!canSave}
+                className="h-9 bg-indigo-600 hover:bg-indigo-700 dark:bg-indigo-500 dark:hover:bg-indigo-600 disabled:opacity-50 disabled:cursor-not-allowed text-white rounded-lg px-3 py-1.5"
+              >
+                Save
+              </button>
+              <button
+                type="button"
+                onClick={onEditCancel}
+                className="h-9 border border-stone-300 dark:border-stone-600 text-stone-700 dark:text-stone-300 hover:bg-stone-100 dark:hover:bg-stone-800 rounded-lg px-3 py-1.5"
+              >
+                Cancel
+              </button>
             </div>
           </div>
-          <input
-            value={editingDraft.amount}
-            onChange={(e) => onDraftChange({ amount: e.target.value })}
-            inputMode="decimal"
-            placeholder="Amount"
-            className="h-9 w-28 border border-stone-300 dark:border-stone-600 bg-transparent dark:bg-stone-900 rounded-lg px-3 py-1.5 tabular-nums"
-          />
-          {needsMonth && (
-            <input
-              type="month"
-              value={editingDraft.targetMonth}
-              onChange={(e) => onDraftChange({ targetMonth: e.target.value })}
-              className="h-9 border border-stone-300 dark:border-stone-600 bg-transparent dark:bg-stone-900 rounded-lg px-3 py-1.5"
-            />
+          {editError && (
+            <div className="text-sm text-red-600 dark:text-red-400">{editError}</div>
           )}
-          <div className="flex gap-1">
-            <button
-              type="submit"
-              disabled={!canSave}
-              className="h-9 bg-indigo-600 hover:bg-indigo-700 dark:bg-indigo-500 dark:hover:bg-indigo-600 disabled:opacity-50 disabled:cursor-not-allowed text-white rounded-lg px-3 py-1.5"
-            >
-              Save
-            </button>
-            <button
-              type="button"
-              onClick={onEditCancel}
-              className="h-9 border border-stone-300 dark:border-stone-600 text-stone-700 dark:text-stone-300 hover:bg-stone-100 dark:hover:bg-stone-800 rounded-lg px-3 py-1.5"
-            >
-              Cancel
-            </button>
-          </div>
         </form>
       ) : (
         <>
@@ -219,6 +248,7 @@ type NewCategoryDraft = {
   kind: GoalKind;
   amount: string;
   targetMonth: string;
+  groupId: number;
 };
 
 const EMPTY_DRAFT: NewCategoryDraft = {
@@ -226,6 +256,7 @@ const EMPTY_DRAFT: NewCategoryDraft = {
   kind: "monthly",
   amount: "",
   targetMonth: "",
+  groupId: 0,
 };
 
 export function CategoriesPage() {
@@ -242,7 +273,11 @@ export function CategoriesPage() {
   });
 
   const [newGroup, setNewGroup] = useState("");
-  const [newGroupScope, setNewGroupScope] = useState<Scope>("personal");
+  // Null until the user picks; falls back to their first scope so the new-group
+  // form is usable as soon as it renders.
+  const [pickedGroupScopeId, setPickedGroupScopeId] = useState<number | null>(null);
+  const { defaultScopeId } = useScopes();
+  const newGroupScopeId = pickedGroupScopeId ?? defaultScopeId;
   const [draftByGroup, setDraftByGroup] = useState<Record<number, NewCategoryDraft>>({});
   const [editingCategoryId, setEditingCategoryId] = useState<number | null>(null);
   const [editingDraft, setEditingDraft] = useState<NewCategoryDraft>(EMPTY_DRAFT);
@@ -252,6 +287,7 @@ export function CategoriesPage() {
   const [deletingCategoryId, setDeletingCategoryId] = useState<number | null>(null);
   const [deleteCategoryError, setDeleteCategoryError] = useState<string | null>(null);
   const [editError, setEditError] = useState<string | null>(null);
+  const [editCategoryError, setEditCategoryError] = useState<string | null>(null);
 
   // Reassignment can only target the same scope — the server rejects the rest,
   // and a cross-scope move would strand transactions in the wrong pool.
@@ -266,7 +302,7 @@ export function CategoriesPage() {
     return {
       category,
       reassignTargets: groups
-        .filter((g) => g.scope === owningGroup.scope)
+        .filter((g) => g.scope_id === owningGroup.scope_id)
         .flatMap((g) =>
           g.categories
             .filter((c) => c.id !== category.id)
@@ -286,14 +322,14 @@ export function CategoriesPage() {
   }
 
   const createGroup = useMutation({
-    mutationFn: (vars: { name: string; scope: Scope }) =>
+    mutationFn: (vars: { name: string; scope_id: number }) =>
       api("/api/category-groups", {
         method: "POST",
-        body: { name: vars.name, scope: vars.scope },
+        body: { name: vars.name, scope_id: vars.scope_id },
       }),
     onSuccess: () => {
       setNewGroup("");
-      setNewGroupScope("personal");
+      setPickedGroupScopeId(null);
       void qc.invalidateQueries({ queryKey: ["category-groups"] });
       void qc.invalidateQueries({ queryKey: ["budget"] });
     },
@@ -333,6 +369,7 @@ export function CategoriesPage() {
       goalKind: GoalKind;
       goalAmountCents: number;
       goalTargetMonth: string | null;
+      groupId: number;
     }) =>
       api(`/api/categories/${vars.categoryId}`, {
         method: "PATCH",
@@ -341,12 +378,18 @@ export function CategoriesPage() {
           goal_kind: vars.goalKind,
           goal_amount_cents: vars.goalAmountCents,
           goal_target_month: vars.goalTargetMonth,
+          group_id: vars.groupId,
         },
       }),
     onSuccess: () => {
       setEditingCategoryId(null);
+      setEditCategoryError(null);
       void qc.invalidateQueries({ queryKey: ["category-groups"] });
       void qc.invalidateQueries({ queryKey: ["budget"] });
+    },
+    onError: (err: unknown) => {
+      const message = err instanceof Error ? err.message : "Failed to update category";
+      setEditCategoryError(message);
     },
   });
 
@@ -359,10 +402,10 @@ export function CategoriesPage() {
   });
 
   const updateGroup = useMutation({
-    mutationFn: (vars: { groupId: number; name: string; scope: Scope }) =>
+    mutationFn: (vars: { groupId: number; name: string; scopeId: number }) =>
       api(`/api/category-groups/${vars.groupId}`, {
         method: "PATCH",
-        body: { name: vars.name, scope: vars.scope },
+        body: { name: vars.name, scope_id: vars.scopeId },
       }),
     onSuccess: () => {
       setEditingGroupId(null);
@@ -506,7 +549,8 @@ export function CategoriesPage() {
           className="bg-white dark:bg-stone-900 border border-stone-200 dark:border-stone-700 rounded-2xl p-5 flex flex-col sm:flex-row gap-3 sm:items-end"
           onSubmit={(e) => {
             e.preventDefault();
-            if (newGroup.trim()) createGroup.mutate({ name: newGroup.trim(), scope: newGroupScope });
+            if (newGroup.trim() && newGroupScopeId !== null)
+              createGroup.mutate({ name: newGroup.trim(), scope_id: newGroupScopeId });
           }}
         >
           <div className="flex-1 space-y-1">
@@ -520,21 +564,7 @@ export function CategoriesPage() {
           </div>
           <div className="space-y-1">
             <label className="text-sm font-medium text-stone-700 dark:text-stone-300">Scope</label>
-            <div className="relative">
-              <select
-                value={newGroupScope}
-                onChange={(e) => setNewGroupScope(e.target.value as Scope)}
-                className="h-9 w-full appearance-none border border-stone-300 dark:border-stone-600 rounded-lg pl-3 pr-8 bg-white dark:bg-stone-900"
-              >
-                <option value="personal">Personal</option>
-                <option value="shared">Family</option>
-              </select>
-              <div className="pointer-events-none absolute inset-y-0 right-2 flex items-center text-stone-400 dark:text-stone-500">
-                <svg className="h-4 w-4" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round">
-                  <path d="M4 6l4 4 4-4" />
-                </svg>
-              </div>
-            </div>
+            <ScopeSelect value={newGroupScopeId} onChange={setPickedGroupScopeId} />
           </div>
           <button
             type="submit"
@@ -571,13 +601,19 @@ export function CategoriesPage() {
                       category={c}
                       isEditing={editingCategoryId === c.id}
                       editingDraft={editingDraft}
+                      groupOptions={(groupsQuery.data ?? []).filter(
+                        (g) => g.scope_id === group.scope_id,
+                      )}
+                      editError={editCategoryError}
                       onEditStart={() => {
                         setEditingCategoryId(c.id);
+                        setEditCategoryError(null);
                         setEditingDraft({
                           name: c.name,
                           kind: c.goal_kind,
                           amount: (c.goal_amount_cents / 100).toFixed(2),
                           targetMonth: c.goal_target_month?.slice(0, 7) ?? "",
+                          groupId: c.group_id,
                         });
                       }}
                       onDraftChange={(patch) => setEditingDraft((d) => ({ ...d, ...patch }))}
@@ -597,9 +633,13 @@ export function CategoriesPage() {
                           goalKind: editingDraft.kind,
                           goalAmountCents: amountCents,
                           goalTargetMonth: needsMonth ? `${editingDraft.targetMonth}-01` : null,
+                          groupId: editingDraft.groupId,
                         });
                       }}
-                      onEditCancel={() => setEditingCategoryId(null)}
+                      onEditCancel={() => {
+                        setEditingCategoryId(null);
+                        setEditCategoryError(null);
+                      }}
                       onDeleteClick={() => {
                         setDeleteCategoryError(null);
                         setDeletingCategoryId(c.id);
@@ -645,8 +685,8 @@ export function CategoriesPage() {
             setEditingGroupId(null);
             setEditError(null);
           }}
-          onSave={(name, scope) => {
-            updateGroup.mutate({ groupId: editingGroupId, name, scope });
+          onSave={(name, scopeId) => {
+            updateGroup.mutate({ groupId: editingGroupId, name, scopeId });
           }}
           isPending={updateGroup.isPending}
           error={editError}
