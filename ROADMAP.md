@@ -27,13 +27,17 @@ These are deliberate design decisions — several diverge from YNAB **on
 purpose**; they are the reason this app exists. Every new feature must respect
 them. Do not "fix" them to match YNAB.
 
-1. **Scopes** (`personal` / `shared`, labelled "Family" in the UI —
-   `backend/app/models/scope.py`, `frontend/src/api/types.ts`): two
-   independent budget pools with **separate Ready-to-Assign totals** for one
-   user. This replaces YNAB's multi-budget concept. Every new feature must be
-   scope-aware: accounts and category groups carry a scope, categorized
-   spending must stay within one scope, and aggregates (RTA, reports, totals)
-   are computed per scope.
+1. **Scopes** (rows in the `scopes` table, one set per user —
+   `backend/app/models/scope.py`, `backend/app/routers/scopes.py`,
+   `frontend/src/lib/useScopes.ts`): independent budget pools with **separate
+   Ready-to-Assign totals** for one user. This replaces YNAB's multi-budget
+   concept. Users add, rename and delete their own from the Settings page;
+   `Personal` and `Family` are only what registration seeds, and a user always
+   has at least one. Every new feature must be scope-aware: accounts and
+   category groups carry a `scope_id`, categorized spending must stay within
+   one scope, and aggregates (RTA, reports, totals) are computed per scope —
+   **for however many scopes exist**, never a hard-coded pair. API responses
+   that report per-scope figures return a list keyed by `scope_id`.
 2. **EUR-only, signed integer cents** (`amount_cents: BigInteger` everywhere;
    positive = inflow, negative = outflow). No currency columns, no floats, no
    milliunits. Multi-currency is an explicit non-goal (see bottom).
@@ -58,7 +62,7 @@ them. Do not "fix" them to match YNAB.
    `budget_calc.py`; `frontend/src/lib/dates.ts`).
 8. **Conventions to follow** (see CLAUDE.md for the full list):
    - One Alembic migration per schema change (`backend/alembic/versions/`,
-     linear chain, currently `0001`–`0005`).
+     linear chain, currently `0001`–`0014`).
    - Frontend patterns: TanStack Query with array keys + broad prefix
      invalidation, inline-edit (click → input, Enter/blur commits, Escape
      cancels), Tailwind utility classes with `dark:` variants, money via
@@ -103,8 +107,8 @@ Implemented:
   `frontend/src/pages/InsightsPage.tsx`). See Phase 5.
 - Responsive layout with dark mode (`darkMode: "media"`), mobile off-canvas nav.
 
-Not implemented (the gap this roadmap closes): payees, splits,
-search/bulk edit, move-money/auto-assign, scheduled transactions, net worth
+Not implemented (the gap this roadmap closes):
+move-money/auto-assign, scheduled transactions, net worth
 over time, generic CSV import, import matching, settings/auth hardening,
 cleared/reconciliation, credit-card budgeting.
 
@@ -113,6 +117,10 @@ Phase 1 closed the rest: transfers are linked transaction pairs
 field is editable from both transaction surfaces, accounts can be renamed,
 retyped, rescoped and closed, and categories can be deleted with optional
 reassignment of their transactions.
+
+Phase 2 closed payees (entity + autocomplete + rename/merge +
+auto-categorize rules), split transactions, and transactions-page
+server-side search/pagination/bulk-category-set.
 
 ---
 
@@ -207,7 +215,11 @@ a typo) is the most painful daily friction.
 
 ---
 
-## Phase 2 — Daily-entry ergonomics: payees, split transactions, search & bulk edit
+## Phase 2 — Daily-entry ergonomics: payees, split transactions, search & bulk edit ✅ **Done**
+
+> Shipped in the release cut from the PR that closed this phase. Several
+> decisions were settled during implementation and are recorded under
+> "Decisions taken" below.
 
 **Goal**: entering and finding transactions is as fast as YNAB.
 
@@ -220,15 +232,28 @@ daily use of a budgeting app.
    (`id`, `user_id`, `name`, unique per user) with `payee_id` FK on
    transactions (keep the string column during migration, backfill, then
    drop). API: list payees, rename (updates all transactions), merge.
+   Shipped as specced: `payees` table + `payee_id` FK (migration `0012`,
+   backfills existing free-text values grouped case/whitespace-insensitively,
+   keeping the most-recently-dated original casing).
+   `GET/PATCH /api/payees` (autocomplete + O(1) rename — renaming touches
+   only the `Payee` row, not every transaction) and
+   `POST /api/payees/{id}/merge`.
    - Autocomplete in transaction forms (datalist or small combobox following
-     existing hand-rolled select pattern).
+     existing hand-rolled select pattern). Shipped as
+     `frontend/src/components/PayeeAutocomplete.tsx`.
    - **Last-used-category suggestion**: when a payee is picked, pre-select
      the category from that payee's most recent categorized transaction
      (YNAB behavior). Respect scope: only suggest categories whose group
-     scope matches the account scope.
+     scope matches the account scope. **Already shipped before this phase**
+     (`services/category_suggest.py`,
+     `GET /api/transactions/category-suggestions`) — excluded from this
+     phase's work.
    - *Stretch (Actual Budget-inspired)*: simple auto-categorization rules
      (payee-contains → category), applied to bank-synced and imported
-     transactions only, never overwriting a user-set category.
+     transactions only, never overwriting a user-set category. **Included**
+     (owner decision, see below): `payee_category_rules` table
+     (migration `0013`), pure matcher in `services/payee_rules.py`, applied
+     only at bank-sync/import time when a row arrives with no category.
 2. **Split transactions**: sub-line model — `transaction_splits` table
    (`transaction_id` FK, `category_id`, `amount_cents`, `memo`) where split
    amounts must sum to the parent amount (validate at the API boundary). A
@@ -236,6 +261,15 @@ daily use of a budgeting app.
    budget activity math (`compute_category_balances`) consumes split lines.
    Scope rule applies per line. UI: expandable split editor in the
    transaction form, following YNAB's remaining-amount pattern.
+   Shipped as specced: `transaction_splits` table (migration `0014`),
+   amounts validated to sum to the parent (422 on mismatch), scope enforced
+   per line. The integration point turned out to be
+   `services/txn_rows.py::build_txn_rows` (a split transaction expands into
+   one `TxnRow` per line before reaching `budget_calc.py`) rather than
+   `compute_category_balances` directly — see "Decisions taken". UI:
+   split-mode toggle in `AddTransactionModal.tsx` / `EditTransactionModal.tsx`
+   (`frontend/src/components/SplitEditor.tsx`) with a live remaining
+   indicator.
 3. **Transactions page, full-capability**
    (`frontend/src/pages/TransactionsPage.tsx` + `routers/transactions.py`):
    - Server-side filtering for account/category (currently client-side) and
@@ -245,14 +279,62 @@ daily use of a budgeting app.
      (bulk endpoints or sequential PATCH — prefer one bulk endpoint each).
    - Inline editing parity with `AccountDetailPage.tsx` (shipped in Phase 1).
 
+   Shipped with one deliberate deviation from the literal text: pagination
+   is **keyset** (cursor on `(date, id)`), not offset — offset paging breaks
+   under concurrent inserts on a list the user is actively editing. This
+   forced `GET /api/transactions`'s response to become an envelope
+   (`{items, next_cursor}`) instead of a bare array — a breaking change,
+   applied to both of its only two call sites (`TransactionsPage.tsx`,
+   `AccountDetailPage.tsx`) in the same change. Filters shipped: `account_id`
+   (now multi-value), `category_id` (matches split lines too), `unassigned`,
+   `ready_to_assign`, free-text `q` over payee/memo. Bulk actions:
+   `POST /api/transactions/bulk-set-category` (new; bulk-delete already
+   existed from earlier work) — mirrors bulk-delete's permissive philosophy,
+   silently skipping transfer legs, split transactions, and scope-mismatched
+   rows rather than erroring.
+
+### Decisions taken
+
+1. **Payees: first-class entity, not free text — [owner decision].** Before
+   implementation, a lighter alternative was proposed: keep `payee` as a
+   free-text column and implement rename/merge as a bulk `UPDATE`, with
+   autocomplete as a grouped prefix query — no migration, no dual-write.
+   The owner chose the ROADMAP's original entity design instead, accepting
+   the larger blast radius that came with it: every call site that read or
+   wrote `Transaction.payee` as a string (`bank_sync.py`,
+   `transfer_match.py`, the transactions router's create/update/list/import
+   paths, `accounts.py`'s balance-adjustment writer) moved to `payee_id` +
+   a shared `services/payees.py::resolve_payee` find-or-create helper.
+2. **Auto-categorize rules shipped now, not deferred.** ROADMAP marked this
+   a "stretch" goal separate from the core payee item; the owner chose to
+   include it in this pass rather than push it to a later one.
+3. **Split expansion lives in `txn_rows.py`, not `budget_calc.py`.**
+   ROADMAP's text said "budget activity math (`compute_category_balances`)
+   consumes split lines" — in practice, `compute_category_balances` never
+   changed. `TxnRow` is already the DB-free boundary both `routers/budget.py`
+   and `routers/insights.py` build through, so expanding one split
+   transaction into N `TxnRow`s at that boundary kept the pure calc module
+   (and its exhaustive pinned tests) untouched, which is a stronger
+   guarantee than the original text implied.
+4. **Migration numbers**: `0012` (payees), `0013` (payee_category_rules),
+   `0014` (transaction_splits) — the chain was at `0011` going into this
+   phase.
+
 ### Acceptance criteria
 
-- Typing a known payee autofills its last category; renaming/merging payees
-  updates history.
+- Typing a known payee autofills its last category (pre-existing,
+  unaffected); renaming/merging payees updates every referencing
+  transaction's displayed name with no transaction rows touched
+  (`test_payees.py`).
 - A split transaction budgets each line to its own category; parent amount
-  integrity enforced (422 on mismatch); budget page activity reflects lines.
-- `/transactions` can search, paginate, filter server-side, and bulk-edit.
-- Migration backfills payees from existing strings without data loss.
+  integrity enforced (422 on mismatch); budget page activity reflects lines
+  (`test_transaction_splits.py`, `test_txn_rows.py`,
+  `test_insights_reconciles_with_the_budget_page_when_a_transaction_is_split`).
+- `/transactions` searches, paginates (keyset), filters server-side, and
+  bulk-edits category or deletes (`test_transactions.py`).
+- Migration `0012` backfills payees from existing strings without data loss,
+  verified case-insensitively (merges "Amazon"/"amazon"/"AMAZON" into one
+  `Payee`, keeping the most-recently-dated casing).
 
 ---
 
@@ -385,9 +467,12 @@ Reflect tab, scope-aware. Called **Insights**, not Reports: `/insights`,
 Transfers used to be two untagged uncategorized transactions, so the receiving
 leg read as income and the sending leg as uncategorized spending. Legs now
 carry `transfer_peer_id`, and `insights_calc._is_internal_transfer` drops both
-legs of a same-scope transfer from every figure on the page. A **cross-scope**
-transfer still appears — it genuinely moves money between pools — so the
-bucket is labelled "Uncategorized (incl. cross-scope transfers)".
+legs of a same-scope transfer from Ready to Assign and from income. Spending
+goes further still: unassigned (`category_id IS NULL`) outgoing money never
+counts as an expense on this page at all, transfer or not, same-scope or
+cross-scope — there is no "Uncategorized" spending bucket. A cross-scope
+transfer's *inflow* leg genuinely moves money into the receiving pool and
+still counts as that scope's income, same as any other unassigned inflow.
 
 ### Acceptance criteria
 
@@ -397,8 +482,8 @@ bucket is labelled "Uncategorized (incl. cross-scope transfers)".
   `test_insights_calc.py::test_month_end_balances_match_compute_category_balances`.
   The latter is load-bearing: `insights_calc` re-implements the rollover walk
   for speed, and that test is what stops it drifting from `budget_calc`.
-- Personal and Family are computed and rendered separately. The only
-  cross-scope figure is the explicitly labelled Personal-vs-Family split bar.
+- Every scope is computed and rendered separately. The only cross-scope figure
+  is the explicitly labelled per-scope split bar.
 
 ---
 
@@ -435,6 +520,30 @@ bucket is labelled "Uncategorized (incl. cross-scope transfers)".
 
    Still open: matching synced rows against *manual* entries the user typed
    ahead of the sync (the double-counting half of this item).
+
+   **[done]** Replaced the stateless `transfer_match.py` recompute-per-call
+   heuristic with a persisted `transfer_match_candidates` table (migration
+   `0015`), maintained incrementally by
+   `services/transfer_candidate_store.py::sync_candidates_for` at every write
+   chokepoint that can change whether a pair matches (create, edit
+   date/amount/account/category, link, unlink; plain deletes need no extra
+   code since both FK columns cascade). `transfer_match.py` still owns the
+   *decision* of what a match is (`is_match`, `is_linkable`,
+   `find_candidates`) — the store only caches its output, so `GET
+   /transfer-candidates` and `GET /transfer-suggestions` read an indexed
+   lookup instead of re-scanning a date window on every request.
+   `test_transfer_candidate_store.py` pins the persisted table against a
+   fresh from-scratch recompute (the same reconciliation pattern
+   `test_insights_calc.py` uses) so a chokepoint that forgets to call
+   `sync_candidates_for` fails a test instead of silently drifting.
+
+   This does **not** revisit the **[decision]** above: the new table stores
+   only "these two rows could be a transfer's two legs," never a verdict, and
+   nothing in `budget_calc.py`/`insights_calc.py` reads it — so it can't
+   become a second source of truth for the budget math. Whether
+   `insights_calc`'s blanket unassigned-outflow exclusion should become
+   precise using this table is a separate, still-open product decision, not
+   assumed by this change.
 3. ~~Plaid webhooks~~ **Done differently**: Plaid was replaced by Enable
    Banking (PSD2, redirect consent), which has no webhook/delta API. Instead
    of webhooks, automatic sync is an in-process scheduler (`SYNC_MODE=auto`)
@@ -562,11 +671,15 @@ Listed so nobody drifts into them. Revisit only on explicit owner request.
 
 - **Multi-currency** — ZeroBudget is EUR-only by design (hard gates at the
   bank-sync boundary; no currency columns).
-- **Native mobile client scope creep on this backend** — a native iOS client
-  is being planned separately in [`IOS_ROADMAP.md`](./IOS_ROADMAP.md); that
-  document tracks its own phases and does not belong in this file.
-- **Multi-user households / sharing** — the `shared` scope models the joint
-  pool for a single login; real multi-login sharing is out of scope.
+- **Mobile client scope creep on this backend** — a React Native client is
+  being planned separately in [`MOBILE_ROADMAP.md`](./MOBILE_ROADMAP.md); that
+  document tracks its own phases and does not belong in this file. (It
+  supersedes the on-hold native-SwiftUI plan in
+  [`IOS_ROADMAP.md`](./IOS_ROADMAP.md).) One caveat: its Phase 0 does land two
+  changes *here* — refresh tokens on `backend/app/security.py`, and OpenAPI-driven
+  type generation replacing the hand-written `frontend/src/api/types.ts`.
+- **Multi-user households / sharing** — a shared scope models the joint pool
+  for a single login; real multi-login sharing is out of scope.
 - **Loan planner / investment tracking** — `loan` accounts may exist as
   simple ledgers, nothing more.
 - **YNAB API sync, rewind/undo history, month notes/flags** — nice-to-haves

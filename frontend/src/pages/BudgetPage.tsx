@@ -1,12 +1,12 @@
 import { useEffect, useState } from "react";
 import { useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
 
-import { api } from "../api/client";
-import type { BudgetCategoryRow, BudgetGroupRow, BudgetMonth, Scope } from "../api/types";
-import { scopeLabel } from "../api/types";
-import { currentMonth, monthLabel, shiftMonth } from "../lib/dates";
-import { formatGoal, monthlyGoalCents } from "../lib/goal";
-import { formatCents, parseAmountToCents } from "../lib/money";
+import { budgetApi, type BudgetCategoryRow, type BudgetGroupRow, type BudgetMonth, currentMonth, formatCents, formatGoal, monthLabel, monthlyGoalCents, parseAmountToCents, type Scope, shiftMonth, useScopes } from "@zerobudget/core";
+import { CoverOverspendingModal } from "../components/CoverOverspendingModal";
+import { FundGoalsPreviewModal } from "../components/FundGoalsPreviewModal";
+import { OverspentCategoriesModal } from "../components/OverspentCategoriesModal";
+import { UnassignedTransactionsIsland } from "../components/UnassignedTransactionsIsland";
+import { availablePillClass } from "../lib/budgetAvailability";
 
 const COLLAPSED_GROUPS_STORAGE_KEY = "budget:collapsed-groups";
 
@@ -29,6 +29,11 @@ const VALUE_COL_PADDING = "md:px-5";
 const TABLE_VALUE_COL_WIDTH = "w-28 md:w-36";
 const TABLE_VALUE_COL_PADDING = "px-2 md:px-5";
 
+const STEPPER_BUTTON_CLASS =
+  "px-3 py-2 rounded-lg border border-stone-300 dark:border-stone-600 bg-white dark:bg-stone-900 hover:bg-stone-100 dark:hover:bg-stone-800";
+
+const OVERSPENT_PILL_CLASS = "bg-red-100 text-red-900 dark:bg-red-900/40 dark:text-red-100";
+
 function loadCollapsedGroups(): Set<number> {
   try {
     const raw = localStorage.getItem(COLLAPSED_GROUPS_STORAGE_KEY);
@@ -39,19 +44,6 @@ function loadCollapsedGroups(): Set<number> {
   } catch {
     return new Set();
   }
-}
-
-function availablePillClass(assignedCents: number, balanceCents: number): string {
-  if (balanceCents < 0) {
-    return "bg-red-100 text-red-800 dark:bg-red-900/50 dark:text-red-200";
-  }
-  if (assignedCents === 0) {
-    return "bg-stone-200 text-stone-600 dark:bg-stone-800 dark:text-stone-300";
-  }
-  if (balanceCents >= assignedCents) {
-    return "bg-emerald-100 text-emerald-800 dark:bg-emerald-900/50 dark:text-emerald-200";
-  }
-  return "bg-amber-100 text-amber-800 dark:bg-amber-900/50 dark:text-amber-200";
 }
 
 function readyToAssignBoxClass(readyCents: number, neededCents: number): string {
@@ -73,6 +65,9 @@ function scopeHeaderClass(assignedCents: number, goalCents: number): string {
 export function BudgetPage() {
   const [month, setMonth] = useState<string>(currentMonth);
   const [collapsedGroups, setCollapsedGroups] = useState<Set<number>>(loadCollapsedGroups);
+  const [fundGoalsScopeId, setFundGoalsScopeId] = useState<number | null>(null);
+  const [overspentScopeId, setOverspentScopeId] = useState<number | null>(null);
+  const [coverCategoryId, setCoverCategoryId] = useState<number | null>(null);
   const qc = useQueryClient();
 
   useEffect(() => {
@@ -93,57 +88,161 @@ export function BudgetPage() {
 
   const budgetQuery = useQuery<BudgetMonth>({
     queryKey: ["budget", month],
-    queryFn: () => api<BudgetMonth>(`/api/budget/${month}`),
+    queryFn: () => budgetApi.get(month),
   });
 
   const assignMutation = useMutation({
     mutationFn: (vars: { categoryId: number; cents: number }) =>
-      api(`/api/budget/${month}/assign`, {
-        method: "POST",
-        body: { category_id: vars.categoryId, amount_cents: vars.cents },
-      }),
+      budgetApi.assign(month, vars.categoryId, vars.cents),
     onSuccess: () => {
       void qc.invalidateQueries({ queryKey: ["budget"] });
     },
   });
 
-  const personalReady = budgetQuery.data?.personal_ready_to_assign_cents ?? 0;
-  const sharedReady = budgetQuery.data?.shared_ready_to_assign_cents ?? 0;
-  const personalGroups: BudgetGroupRow[] =
-    budgetQuery.data?.groups.filter((g) => g.scope === "personal") ?? [];
-  const sharedGroups: BudgetGroupRow[] =
-    budgetQuery.data?.groups.filter((g) => g.scope === "shared") ?? [];
-  const personalNeededCents = personalGroups
-    .flatMap((g) => g.categories)
-    .reduce((s, c) => s + (c.needed_this_month_cents ?? 0), 0);
-  const sharedNeededCents = sharedGroups
-    .flatMap((g) => g.categories)
-    .reduce((s, c) => s + (c.needed_this_month_cents ?? 0), 0);
+  const fundGoalsPreviewQuery = useQuery({
+    queryKey: ["budget", month, "fund-goals-preview", fundGoalsScopeId],
+    queryFn: () => budgetApi.previewFundGoals(month, fundGoalsScopeId!),
+    enabled: fundGoalsScopeId !== null,
+  });
+
+  const fundGoalsCommitMutation = useMutation({
+    mutationFn: () => budgetApi.commitFundGoals(month, fundGoalsScopeId!),
+    onSuccess: () => {
+      void qc.invalidateQueries({ queryKey: ["budget"] });
+      setFundGoalsScopeId(null);
+    },
+  });
+
+  const moveMoneyMutation = useMutation({
+    mutationFn: (vars: { fromCategoryId: number; toCategoryId: number; amountCents: number }) =>
+      budgetApi.moveMoney(month, vars.fromCategoryId, vars.toCategoryId, vars.amountCents),
+    onSuccess: () => {
+      void qc.invalidateQueries({ queryKey: ["budget"] });
+      setCoverCategoryId(null);
+    },
+  });
+
+  const { scopes } = useScopes();
+  const readyByScopeId = new Map(
+    (budgetQuery.data?.ready_to_assign ?? []).map((row) => [
+      row.scope_id,
+      row.ready_to_assign_cents,
+    ]),
+  );
+  const groupsByScopeId = new Map<number, BudgetGroupRow[]>();
+  for (const group of budgetQuery.data?.groups ?? []) {
+    groupsByScopeId.set(group.scope_id, [
+      ...(groupsByScopeId.get(group.scope_id) ?? []),
+      group,
+    ]);
+  }
+  const neededCentsFor = (groups: BudgetGroupRow[]) =>
+    groups
+      .flatMap((g) => g.categories)
+      .reduce((s, c) => s + (c.needed_this_month_cents ?? 0), 0);
+
+  const allCategoriesFlat = (budgetQuery.data?.groups ?? []).flatMap((g) =>
+    g.categories.map((c) => ({ ...c, groupName: g.name, scopeId: g.scope_id })),
+  );
+
+  const overspentCountByScopeId = new Map<number, number>();
+  for (const c of allCategoriesFlat) {
+    if (c.balance_cents < 0) {
+      overspentCountByScopeId.set(c.scopeId, (overspentCountByScopeId.get(c.scopeId) ?? 0) + 1);
+    }
+  }
+
+  const overspentCategoriesForModal = allCategoriesFlat
+    .filter((c) => c.scopeId === overspentScopeId && c.balance_cents < 0)
+    .map((c) => ({
+      id: c.id,
+      name: c.name,
+      groupName: c.groupName,
+      assignedCents: c.assigned_cents,
+      balanceCents: c.balance_cents,
+    }));
+
+  const coverTargetCategory = allCategoriesFlat.find((c) => c.id === coverCategoryId);
+  const coverTarget = coverTargetCategory
+    ? { id: coverTargetCategory.id, name: coverTargetCategory.name, balanceCents: coverTargetCategory.balance_cents }
+    : null;
+
+  const coverSourceCandidates = coverTargetCategory
+    ? allCategoriesFlat
+        .filter(
+          (c) =>
+            c.scopeId === coverTargetCategory.scopeId &&
+            c.id !== coverTargetCategory.id &&
+            c.balance_cents > 0,
+        )
+        .map((c) => ({ id: c.id, name: c.name, groupName: c.groupName, balanceCents: c.balance_cents }))
+    : [];
 
   return (
     <div className="max-w-4xl space-y-6">
-      <header className="flex items-center justify-between">
-        <h1 className="text-2xl font-semibold">Budget</h1>
-        <div className="flex items-center gap-2">
-          <button
-            onClick={() => setMonth((m) => shiftMonth(m, -1))}
-            className="px-3 py-2 rounded-lg border border-stone-300 dark:border-stone-600 bg-white dark:bg-stone-900 hover:bg-stone-100 dark:hover:bg-stone-800"
-          >
-            ←
-          </button>
-          <div className="min-w-[8rem] text-center font-medium">{monthLabel(month)}</div>
-          <button
-            onClick={() => setMonth((m) => shiftMonth(m, 1))}
-            className="px-3 py-2 rounded-lg border border-stone-300 dark:border-stone-600 bg-white dark:bg-stone-900 hover:bg-stone-100 dark:hover:bg-stone-800"
-          >
-            →
-          </button>
+      <header className="space-y-3">
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <h1 className="text-2xl font-semibold">Budget</h1>
+          <div className="flex items-center gap-2">
+            <button
+              onClick={() => setMonth((m) => shiftMonth(m, -1))}
+              className={STEPPER_BUTTON_CLASS}
+            >
+              ←
+            </button>
+            <div className="min-w-[8rem] text-center font-medium">{monthLabel(month)}</div>
+            <button
+              onClick={() => setMonth((m) => shiftMonth(m, 1))}
+              className={STEPPER_BUTTON_CLASS}
+            >
+              →
+            </button>
+            {month !== currentMonth() && (
+              <button
+                onClick={() => setMonth(currentMonth())}
+                className={`hidden md:inline-flex ${STEPPER_BUTTON_CLASS}`}
+              >
+                Today
+              </button>
+            )}
+          </div>
         </div>
+        {month !== currentMonth() && (
+          <button
+            onClick={() => setMonth(currentMonth())}
+            className="md:hidden w-full py-1.5 rounded-lg border border-stone-300 dark:border-stone-600 bg-white dark:bg-stone-900 hover:bg-stone-100 dark:hover:bg-stone-800 text-sm font-medium"
+          >
+            Today
+          </button>
+        )}
       </header>
 
+      <UnassignedTransactionsIsland />
+
       <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
-        <ReadyToAssignPill scope="personal" cents={personalReady} neededCents={personalNeededCents} />
-        <ReadyToAssignPill scope="shared" cents={sharedReady} neededCents={sharedNeededCents} />
+        {scopes.map((scope) => {
+          const overspentCount = overspentCountByScopeId.get(scope.id) ?? 0;
+          return (
+            <div key={scope.id} className="flex gap-4">
+              <div className="flex-1">
+                <ReadyToAssignPill
+                  scope={scope}
+                  cents={readyByScopeId.get(scope.id) ?? 0}
+                  neededCents={neededCentsFor(groupsByScopeId.get(scope.id) ?? [])}
+                />
+              </div>
+              {overspentCount > 0 && (
+                <div className="flex-1">
+                  <OverspentCategoriesPill
+                    scope={scope}
+                    count={overspentCount}
+                    onClick={() => setOverspentScopeId(scope.id)}
+                  />
+                </div>
+              )}
+            </div>
+          );
+        })}
       </div>
 
       {budgetQuery.isLoading && (
@@ -163,22 +262,56 @@ export function BudgetPage() {
         </div>
       )}
 
-      <ScopeSection
-        scope="personal"
-        groups={personalGroups}
-        collapsedGroups={collapsedGroups}
-        toggleGroup={toggleGroup}
-        onAssign={(categoryId, cents) =>
-          assignMutation.mutate({ categoryId, cents })
-        }
+      {scopes.map((scope) => (
+        <ScopeSection
+          key={scope.id}
+          scope={scope}
+          groups={groupsByScopeId.get(scope.id) ?? []}
+          collapsedGroups={collapsedGroups}
+          toggleGroup={toggleGroup}
+          onAssign={(categoryId, cents) => assignMutation.mutate({ categoryId, cents })}
+          onFundGoals={() => setFundGoalsScopeId(scope.id)}
+        />
+      ))}
+
+      <FundGoalsPreviewModal
+        scopeName={scopes.find((s) => s.id === fundGoalsScopeId)?.name ?? ""}
+        preview={fundGoalsPreviewQuery.data ?? null}
+        isLoading={fundGoalsPreviewQuery.isLoading}
+        isOpen={fundGoalsScopeId !== null}
+        onClose={() => setFundGoalsScopeId(null)}
+        onConfirm={() => fundGoalsCommitMutation.mutate()}
+        isPending={fundGoalsCommitMutation.isPending}
+        error={fundGoalsCommitMutation.isError ? "Failed to fund goals." : null}
       />
-      <ScopeSection
-        scope="shared"
-        groups={sharedGroups}
-        collapsedGroups={collapsedGroups}
-        toggleGroup={toggleGroup}
-        onAssign={(categoryId, cents) =>
-          assignMutation.mutate({ categoryId, cents })
+
+      <OverspentCategoriesModal
+        scopeName={scopes.find((s) => s.id === overspentScopeId)?.name ?? ""}
+        categories={overspentCategoriesForModal}
+        isOpen={overspentScopeId !== null}
+        onClose={() => {
+          setOverspentScopeId(null);
+          setCoverCategoryId(null);
+        }}
+        onSelectCategory={(categoryId) => setCoverCategoryId(categoryId)}
+      />
+      <CoverOverspendingModal
+        targetCategory={coverTarget}
+        sourceCandidates={coverSourceCandidates}
+        isOpen={coverCategoryId !== null}
+        onClose={() => setCoverCategoryId(null)}
+        onConfirm={(sourceCategoryId, amountCents) =>
+          moveMoneyMutation.mutate({
+            fromCategoryId: sourceCategoryId,
+            toCategoryId: coverCategoryId!,
+            amountCents,
+          })
+        }
+        isPending={moveMoneyMutation.isPending}
+        error={
+          moveMoneyMutation.isError
+            ? "Couldn't move money — check the amount and try again."
+            : null
         }
       />
     </div>
@@ -197,11 +330,35 @@ function ReadyToAssignPill({
   return (
     <div className={`rounded-2xl p-5 ${readyToAssignBoxClass(cents, neededCents)}`}>
       <div className="text-xs uppercase tracking-wide opacity-70">
-        Ready to Assign — {scopeLabel(scope)}
+        Ready to Assign — {scope.name}
       </div>
       <div className="text-3xl font-semibold tabular-nums">{formatCents(cents)}</div>
       <div className="text-xs mt-1 opacity-80 tabular-nums">Needed: {formatCents(neededCents)}</div>
     </div>
+  );
+}
+
+function OverspentCategoriesPill({
+  scope,
+  count,
+  onClick,
+}: {
+  scope: Scope;
+  count: number;
+  onClick: () => void;
+}) {
+  return (
+    <button
+      type="button"
+      onClick={onClick}
+      className={`text-left w-full rounded-2xl p-5 ${OVERSPENT_PILL_CLASS}`}
+    >
+      <div className="text-xs uppercase tracking-wide opacity-70">Overspent — {scope.name}</div>
+      <div className="text-3xl font-semibold tabular-nums">{count}</div>
+      <div className="text-xs mt-1 opacity-80">
+        {count === 1 ? "Overspent Category" : "Overspent Categories"}
+      </div>
+    </button>
   );
 }
 
@@ -211,32 +368,49 @@ function ScopeSection({
   collapsedGroups,
   toggleGroup,
   onAssign,
+  onFundGoals,
 }: {
   scope: Scope;
   groups: BudgetGroupRow[];
   collapsedGroups: Set<number>;
   toggleGroup: (groupId: number) => void;
   onAssign: (categoryId: number, cents: number) => void;
+  onFundGoals: () => void;
 }) {
   const allCategories = groups.flatMap((g) => g.categories);
   const totalGoalCents = allCategories.reduce((s, c) => s + monthlyGoalCents(c), 0);
   const totalAssignedCents = allCategories.reduce((s, c) => s + c.assigned_cents, 0);
   const totalActivityCents = allCategories.reduce((s, c) => s + c.activity_cents, 0);
   const totalAvailableCents = allCategories.reduce((s, c) => s + c.balance_cents, 0);
+  const totalNeededCents = allCategories.reduce(
+    (s, c) => s + (c.needed_this_month_cents ?? 0),
+    0,
+  );
 
   return (
     <section className="space-y-3">
       <div
         className={`flex items-center justify-between rounded-xl px-4 py-2 ${scopeHeaderClass(totalAssignedCents, totalGoalCents)}`}
       >
-        <h2 className="text-sm font-semibold uppercase tracking-wide">{scopeLabel(scope)}</h2>
-        <span className="text-xs font-medium tabular-nums">
-          Needed {formatCents(totalGoalCents)}/mo
-        </span>
+        <h2 className="text-sm font-semibold uppercase tracking-wide">{scope.name}</h2>
+        <div className="flex items-center gap-3">
+          <span className="text-xs font-medium tabular-nums">
+            Needed {formatCents(totalGoalCents)}/mo
+          </span>
+          {totalNeededCents > 0 && (
+            <button
+              type="button"
+              onClick={onFundGoals}
+              className="px-2 py-1 rounded-lg bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-semibold"
+            >
+              Fund goals
+            </button>
+          )}
+        </div>
       </div>
       {groups.length === 0 ? (
         <div className="bg-white dark:bg-stone-900 border border-dashed border-stone-300 dark:border-stone-700 rounded-2xl p-6 text-center text-sm text-stone-500 dark:text-stone-400">
-          No {scopeLabel(scope).toLowerCase()} category groups yet. Add one on the{" "}
+          No {scope.name} category groups yet. Add one on the{" "}
           <a className="text-indigo-600 dark:text-indigo-400 hover:underline" href="/categories">
             Categories
           </a>{" "}

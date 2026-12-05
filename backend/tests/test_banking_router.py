@@ -9,7 +9,7 @@ from typing import Any
 from app.config import get_settings
 from app.services.banking_client import BankingError, get_banking_client
 from app.main import app
-from tests.conftest import register_user
+from tests.conftest import FAMILY, PERSONAL, register_user, scope_id
 
 MOCK_ASPSP = {"name": "Mock ASPSP", "country": "FI", "logo": None}
 
@@ -95,7 +95,11 @@ async def _connect(client, headers, fake: FakeBankingClient) -> dict[str, Any]:
     """Run the full connect flow and return the callback response body."""
     r = await client.post(
         "/api/banking/connections",
-        json={"aspsp_name": "Mock ASPSP", "aspsp_country": "FI"},
+        json={
+            "aspsp_name": "Mock ASPSP",
+            "aspsp_country": "FI",
+            "scope_id": await scope_id(client, headers, PERSONAL),
+        },
         headers=headers,
     )
     assert r.status_code == 201, r.text
@@ -146,7 +150,11 @@ async def test_connect_with_shared_scope_creates_shared_accounts(client):
 
     r = await client.post(
         "/api/banking/connections",
-        json={"aspsp_name": "Mock ASPSP", "aspsp_country": "FI", "scope": "shared"},
+        json={
+            "aspsp_name": "Mock ASPSP",
+            "aspsp_country": "FI",
+            "scope_id": await scope_id(client, headers, FAMILY),
+        },
         headers=headers,
     )
     assert r.status_code == 201, r.text
@@ -161,7 +169,7 @@ async def test_connect_with_shared_scope_creates_shared_accounts(client):
     r = await client.get("/api/accounts", headers=headers)
     accounts = r.json()
     assert len(accounts) == 1
-    assert accounts[0]["scope"] == "shared"
+    assert accounts[0]["scope_id"] == await scope_id(client, headers, FAMILY)
 
 
 async def test_callback_imports_opening_balance(client):
@@ -180,6 +188,53 @@ async def test_callback_imports_opening_balance(client):
     accounts = r.json()
     # Bank balance (100000) reconciled against the one imported transaction (-4250).
     assert accounts[0]["balance_cents"] == 100_000
+
+
+async def test_reconnect_reuses_existing_connection_and_accounts(client):
+    """Re-authorizing an already-linked bank (e.g. after SESSION_EXPIRED) must
+    not spin up a parallel connection/accounts — that would replay a full
+    historical sync and a second opening balance on top of what's already
+    there."""
+    fake = FakeBankingClient(
+        session=_session_body(),
+        balances=[
+            {"balance_type": "CLBD", "balance_amount": {"amount": "1000.00", "currency": "EUR"}}
+        ],
+    )
+    _install_fake(fake)
+    headers = await register_user(client)
+    first = await _connect(client, headers, fake)
+    connection_id = first["connection"]["id"]
+    account_id = first["account_ids"][0]
+
+    # Simulate the bank issuing a new account uid for the same IBAN on
+    # re-authorization, which is how Enable Banking's uid can behave across
+    # separate consents.
+    fake.session = _session_body(accounts=[{**EUR_ACCOUNT, "uid": "uid_2"}])
+    second = await _connect(client, headers, fake)
+
+    assert second["connection"]["id"] == connection_id
+    assert second["account_ids"] == [account_id]
+    # Reused connection is not a first sync: no re-widened window, no second
+    # opening balance, and the already-imported transaction dedups cleanly
+    # against the same account id.
+    assert second["sync"]["added"] == 0
+    assert second["sync"]["modified"] == 0
+
+    r = await client.get("/api/banking/connections", headers=headers)
+    assert len(r.json()) == 1
+
+    r = await client.get("/api/accounts", headers=headers)
+    accounts = r.json()
+    assert len(accounts) == 1
+    assert accounts[0]["id"] == account_id
+    # Bank balance (100000) minus the one transaction (-4250); unchanged by
+    # the reconnect, not doubled.
+    assert accounts[0]["balance_cents"] == 100_000
+
+    r = await client.get("/api/transactions", headers=headers)
+    payees = [t["payee"] for t in r.json()["items"]]
+    assert payees.count("Opening Balance") == 1
 
 
 async def test_callback_rejects_unknown_state(client):
@@ -201,7 +256,11 @@ async def test_callback_rejects_foreign_state(client):
 
     r = await client.post(
         "/api/banking/connections",
-        json={"aspsp_name": "Mock ASPSP", "aspsp_country": "FI"},
+        json={
+            "aspsp_name": "Mock ASPSP",
+            "aspsp_country": "FI",
+            "scope_id": await scope_id(client, alice, PERSONAL),
+        },
         headers=alice,
     )
     state = r.json()["state"]
@@ -221,7 +280,11 @@ async def test_callback_rejects_bank_with_no_eur_accounts(client):
 
     r = await client.post(
         "/api/banking/connections",
-        json={"aspsp_name": "Mock ASPSP", "aspsp_country": "FI"},
+        json={
+            "aspsp_name": "Mock ASPSP",
+            "aspsp_country": "FI",
+            "scope_id": await scope_id(client, headers, PERSONAL),
+        },
         headers=headers,
     )
     state = r.json()["state"]
@@ -308,7 +371,11 @@ async def test_callback_rejects_xxx_currency_account_with_non_eur_balance(client
 
     r = await client.post(
         "/api/banking/connections",
-        json={"aspsp_name": "Mock ASPSP", "aspsp_country": "FI"},
+        json={
+            "aspsp_name": "Mock ASPSP",
+            "aspsp_country": "FI",
+            "scope_id": await scope_id(client, headers, PERSONAL),
+        },
         headers=headers,
     )
     state = r.json()["state"]
@@ -328,7 +395,11 @@ async def test_callback_rejects_xxx_currency_account_with_no_balances(client):
 
     r = await client.post(
         "/api/banking/connections",
-        json={"aspsp_name": "Mock ASPSP", "aspsp_country": "FI"},
+        json={
+            "aspsp_name": "Mock ASPSP",
+            "aspsp_country": "FI",
+            "scope_id": await scope_id(client, headers, PERSONAL),
+        },
         headers=headers,
     )
     state = r.json()["state"]

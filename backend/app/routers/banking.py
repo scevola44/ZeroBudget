@@ -4,8 +4,8 @@ Endpoints under ``/api/banking``:
 
 - ``GET  /aspsps`` — banks available for linking.
 - ``POST /connections`` — start the redirect-based bank authorization.
-- ``POST /connections/callback`` — complete it: create session, connection,
-  accounts, and run the first sync.
+- ``POST /connections/callback`` — complete it: create (or, on re-auth of an
+  already-linked bank, reuse) the connection and accounts, and sync.
 - ``GET  /connections`` / ``DELETE /connections/{id}`` — list / unlink.
 - ``POST /sync`` — manual global sync run (quota-guarded).
 - ``GET  /sync/status`` — quota + scheduling info for the UI.
@@ -23,7 +23,7 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.config import get_settings
-from app.deps import CurrentUser, DbSession
+from app.deps import CurrentUser, DbSession, owned_scope
 from app.models import Account, BankAuthRequest, BankConnection, SyncRun
 from app.schemas.banking import (
     AspspResponse,
@@ -80,6 +80,7 @@ def _summary_to_result(summary: SyncSummary, connection: BankConnection) -> Conn
         skipped_non_eur=summary.skipped_non_eur,
         skipped_unknown_account=summary.skipped_unknown_account,
         skipped_unparseable_date=summary.skipped_unparseable_date,
+        skipped_deleted=summary.skipped_deleted,
         error_code=summary.error_code,
         touched_account_ids=summary.touched_account_ids,
     )
@@ -131,6 +132,10 @@ async def start_connection(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
             detail="ENABLE_BANKING_REDIRECT_URL is not configured.",
         )
+    # Before the redirect is minted at the bank: an unusable scope should fail
+    # here, not after the user has authorized at their bank's site.
+    await owned_scope(db, current_user.id, payload.scope_id)
+
     state = uuid.uuid4().hex
     try:
         authorization_url = await banking.start_auth(
@@ -148,7 +153,7 @@ async def start_connection(
             state=state,
             aspsp_name=payload.aspsp_name,
             aspsp_country=payload.aspsp_country.upper(),
-            scope=payload.scope,
+            scope_id=payload.scope_id,
         )
     )
     await db.commit()
@@ -292,31 +297,78 @@ async def complete_connection(
             detail="No EUR-denominated accounts found at this bank. ZeroBudget is EUR-only.",
         )
 
-    connection = BankConnection(
-        user_id=current_user.id,
-        session_id_encrypted=encrypt(session["session_id"]),
-        aspsp_name=auth_request.aspsp_name,
-        aspsp_country=auth_request.aspsp_country,
-        valid_until=_parse_valid_until(session),
+    # Re-authorizing an already-linked bank (e.g. after SESSION_EXPIRED) goes
+    # through this same callback. Reuse the existing connection/accounts
+    # instead of creating parallel ones: a brand-new BankConnection would have
+    # last_synced_at=None, so the next sync would treat it as a first sync
+    # again — re-running the month-to-date-or-fetch-window + opening-balance
+    # logic below against what is actually the same bank data, duplicating
+    # every transaction and adding a second opening balance.
+    connection = (
+        (
+            await db.execute(
+                select(BankConnection).where(
+                    BankConnection.user_id == current_user.id,
+                    BankConnection.aspsp_name == auth_request.aspsp_name,
+                    BankConnection.aspsp_country == auth_request.aspsp_country,
+                )
+            )
+        )
+        .scalars()
+        .first()
     )
-    db.add(connection)
-    await db.flush()
+    if connection is not None:
+        connection.session_id_encrypted = encrypt(session["session_id"])
+        connection.valid_until = _parse_valid_until(session)
+        connection.last_error_code = None
+    else:
+        connection = BankConnection(
+            user_id=current_user.id,
+            session_id_encrypted=encrypt(session["session_id"]),
+            aspsp_name=auth_request.aspsp_name,
+            aspsp_country=auth_request.aspsp_country,
+            valid_until=_parse_valid_until(session),
+        )
+        db.add(connection)
+        await db.flush()
 
-    created_accounts: list[Account] = []
+    linked_accounts: list[Account] = []
     for raw in eur_accounts:
         iban = (raw.get("account_id") or {}).get("iban")
+        mask = iban[-4:] if iban else None
+        existing_account = (
+            (
+                await db.execute(
+                    select(Account).where(
+                        Account.bank_connection_id == connection.id,
+                        Account.bank_account_mask == mask,
+                    )
+                )
+            )
+            .scalars()
+            .first()
+            if mask is not None
+            else None
+        )
+        if existing_account is not None:
+            # Bank-owned identifiers only; name/scope/closed stay as the user
+            # left them.
+            existing_account.bank_account_uid = raw.get("uid")
+            existing_account.bank_product_name = raw.get("product")
+            linked_accounts.append(existing_account)
+            continue
         acc = Account(
             user_id=current_user.id,
             name=_account_display_name(raw, auth_request.aspsp_name),
             type="checking",
-            scope=auth_request.scope,
+            scope_id=auth_request.scope_id,
             bank_connection_id=connection.id,
             bank_account_uid=raw.get("uid"),
-            bank_account_mask=iban[-4:] if iban else None,
+            bank_account_mask=mask,
             bank_product_name=raw.get("product"),
         )
         db.add(acc)
-        created_accounts.append(acc)
+        linked_accounts.append(acc)
     await db.delete(auth_request)
     await db.flush()
 
@@ -341,7 +393,7 @@ async def complete_connection(
 
     return CallbackResponse(
         connection=BankConnectionResponse.model_validate(connection),
-        account_ids=[a.id for a in created_accounts],
+        account_ids=[a.id for a in linked_accounts],
         skipped_accounts=skipped,
         sync=_summary_to_result(summary, connection),
     )
