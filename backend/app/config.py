@@ -15,7 +15,11 @@ class Settings(BaseSettings):
     # JWT signing. Override in prod via env var.
     jwt_secret: str = "dev-secret-change-me"
     jwt_algorithm: str = "HS256"
-    jwt_expire_minutes: int = 60 * 24 * 7  # one week
+    # Access tokens are short-lived; clients renew them with a refresh token.
+    jwt_expire_minutes: int = 60
+    # Sliding: every rotation issues a fresh token with a full lifetime, so only
+    # a client idle for this long is logged out.
+    refresh_token_expire_days: int = 90
 
     # Where the built SPA lives when running the production image.
     # Unset/empty in dev: the frontend is served by Vite instead.
@@ -51,10 +55,12 @@ class Settings(BaseSettings):
     # in-process scheduler; "manual" leaves runs to the user, same daily cap.
     sync_mode: str = "manual"
     sync_max_per_day: int = 4
-    # Transaction re-fetch windows in days (EB has no delta API; we re-fetch
-    # a window and dedup).
+    # Re-fetch window in days for a non-first sync (EB has no delta API; we
+    # re-fetch a window and dedup). A first sync instead fetches month-to-date
+    # (see ``bank_sync.sync_connection``) so a newly linked account starts
+    # clean at the current budget month rather than importing months of
+    # already-elapsed history to categorize.
     sync_fetch_days: int = 14
-    sync_first_fetch_days: int = 90
 
     @property
     def cors_origin_list(self) -> list[str]:

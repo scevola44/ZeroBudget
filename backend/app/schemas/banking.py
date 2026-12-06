@@ -2,10 +2,10 @@ from datetime import datetime
 
 from pydantic import BaseModel, ConfigDict, Field
 
-from app.models.scope import PERSONAL, Scope
+from app.schemas.base import ResponseModel
 
 
-class AspspResponse(BaseModel):
+class AspspResponse(ResponseModel):
     name: str
     country: str
     logo: str | None = None
@@ -14,7 +14,7 @@ class AspspResponse(BaseModel):
 class ConnectRequest(BaseModel):
     aspsp_name: str = Field(min_length=1, max_length=255)
     aspsp_country: str = Field(min_length=2, max_length=2)
-    scope: Scope = PERSONAL
+    scope_id: int
 
 
 class ConnectResponse(BaseModel):
@@ -43,7 +43,7 @@ class BankConnectionResponse(BaseModel):
     last_error_code: str | None
 
 
-class ConnectionSyncResult(BaseModel):
+class ConnectionSyncResult(ResponseModel):
     connection_id: int
     aspsp_name: str
     added: int
@@ -52,6 +52,7 @@ class ConnectionSyncResult(BaseModel):
     skipped_non_eur: int
     skipped_unknown_account: int
     skipped_unparseable_date: int
+    skipped_deleted: int
     error_code: str | None = None
     touched_account_ids: list[int]
 

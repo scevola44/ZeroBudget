@@ -3,7 +3,15 @@
 import pytest
 from httpx import AsyncClient
 
-from tests.conftest import create_account, create_category, create_group, register_user
+from tests.conftest import (
+    FAMILY,
+    PERSONAL,
+    create_account,
+    create_category,
+    create_group,
+    list_transactions,
+    register_user,
+)
 
 
 @pytest.mark.asyncio
@@ -113,6 +121,25 @@ async def test_cannot_create_category_in_other_users_group(client: AsyncClient):
 
 
 @pytest.mark.asyncio
+async def test_cannot_move_category_into_different_scope_group(client: AsyncClient):
+    headers = await register_user(client)
+    personal_group = await create_group(client, headers, "Personal", scope=PERSONAL)
+    shared_group = await create_group(client, headers, "Family", scope=FAMILY)
+    dining = await create_category(client, headers, personal_group, "Dining")
+
+    r = await client.patch(
+        f"/api/categories/{dining}",
+        json={"group_id": shared_group},
+        headers=headers,
+    )
+    assert r.status_code == 422, r.text
+
+    groups = (await client.get("/api/category-groups", headers=headers)).json()
+    personal = next(g for g in groups if g["id"] == personal_group)
+    assert any(c["id"] == dining for c in personal["categories"])
+
+
+@pytest.mark.asyncio
 async def test_cannot_move_category_into_other_users_group(client: AsyncClient):
     alice = await register_user(client, "alice@example.com")
     bob = await register_user(client, "bob@example.com")
@@ -170,7 +197,7 @@ async def test_deleting_a_category_can_rehome_its_transactions(client: AsyncClie
     )
     assert r.status_code == 204, r.text
 
-    rows = (await client.get("/api/transactions", headers=headers)).json()
+    rows = await list_transactions(client, headers)
     assert [row["category_id"] for row in rows] == [groceries]
 
 
@@ -197,7 +224,7 @@ async def test_deleting_a_category_without_reassignment_uncategorizes(client: As
     r = await client.delete(f"/api/categories/{dining}", headers=headers)
     assert r.status_code == 204, r.text
 
-    rows = (await client.get("/api/transactions", headers=headers)).json()
+    rows = await list_transactions(client, headers)
     assert [row["category_id"] for row in rows] == [None]
 
 
@@ -206,8 +233,8 @@ async def test_reassigning_across_scopes_is_rejected(client: AsyncClient):
     """The moved transactions would sit in a category whose scope disagrees
     with their account — the state the transaction scope guard prevents."""
     headers = await register_user(client)
-    personal_group = await create_group(client, headers, "Personal", scope="personal")
-    shared_group = await create_group(client, headers, "Family", scope="shared")
+    personal_group = await create_group(client, headers, "Personal", scope=PERSONAL)
+    shared_group = await create_group(client, headers, "Family", scope=FAMILY)
     dining = await create_category(client, headers, personal_group, "Dining")
     joint_food = await create_category(client, headers, shared_group, "Food")
 

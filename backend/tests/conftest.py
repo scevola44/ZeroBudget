@@ -21,13 +21,14 @@ from collections.abc import AsyncIterator  # noqa: E402
 
 import pytest_asyncio  # noqa: E402
 from httpx import ASGITransport, AsyncClient  # noqa: E402
-from sqlalchemy import event  # noqa: E402
+from sqlalchemy import event, select, update  # noqa: E402
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine  # noqa: E402
 from sqlalchemy.pool import StaticPool  # noqa: E402
 
 from app.db import Base, get_db  # noqa: E402
 from app.main import app  # noqa: E402
 from app.models import *  # noqa: F401,F403,E402
+from app.models import DeletedExternalTransaction, Scope, Transaction  # noqa: E402 — named imports for the helpers below
 
 
 def _enable_sqlite_fks(dbapi_connection, _connection_record) -> None:
@@ -65,15 +66,50 @@ async def client() -> AsyncIterator[AsyncClient]:
     await engine.dispose()
 
 
-async def register_user(
+async def register_tokens(
     client: AsyncClient, email: str = "user@example.com", password: str = "supersecret"
-) -> dict[str, str]:
-    """Register a user and return an Authorization header dict."""
+) -> dict[str, object]:
+    """Register a user and return the full token response body."""
     r = await client.post(
         "/api/auth/register", json={"email": email, "password": password}
     )
     assert r.status_code == 201, r.text
-    return {"Authorization": f"Bearer {r.json()['access_token']}"}
+    return r.json()
+
+
+async def register_user(
+    client: AsyncClient, email: str = "user@example.com", password: str = "supersecret"
+) -> dict[str, str]:
+    """Register a user and return an Authorization header dict."""
+    tokens = await register_tokens(client, email, password)
+    return {"Authorization": f"Bearer {tokens['access_token']}"}
+
+
+PERSONAL = "Personal"
+FAMILY = "Family"
+
+
+async def add_scope(db: AsyncSession, user_id: int, name: str = PERSONAL) -> Scope:
+    """Create a scope for a user built directly through the ORM.
+
+    Tests that go through ``/api/auth/register`` get their scopes seeded for
+    free; the ones that construct a ``User`` row themselves need this.
+    """
+    scope = Scope(user_id=user_id, name=name, sort_order=0)
+    db.add(scope)
+    await db.flush()
+    return scope
+
+
+async def scope_ids(client: AsyncClient, headers: dict[str, str]) -> dict[str, int]:
+    """Name -> id for a user's scopes. Registration seeds Personal and Family."""
+    r = await client.get("/api/scopes", headers=headers)
+    assert r.status_code == 200, r.text
+    return {s["name"]: s["id"] for s in r.json()}
+
+
+async def scope_id(client: AsyncClient, headers: dict[str, str], name: str) -> int:
+    return (await scope_ids(client, headers))[name]
 
 
 async def create_account(
@@ -81,12 +117,21 @@ async def create_account(
     headers: dict[str, str],
     name: str = "Checking",
     *,
-    scope: str = "personal",
+    scope: str = PERSONAL,
     type: str = "checking",
 ) -> int:
+    """Create an account in the scope *named* ``scope``.
+
+    Tests name scopes rather than passing ids so they keep reading as English;
+    the id is resolved here.
+    """
     r = await client.post(
         "/api/accounts",
-        json={"name": name, "type": type, "scope": scope},
+        json={
+            "name": name,
+            "type": type,
+            "scope_id": await scope_id(client, headers, scope),
+        },
         headers=headers,
     )
     assert r.status_code == 201, r.text
@@ -98,15 +143,33 @@ async def create_group(
     headers: dict[str, str],
     name: str = "Bills",
     *,
-    scope: str = "personal",
+    scope: str = PERSONAL,
 ) -> int:
     r = await client.post(
         "/api/category-groups",
-        json={"name": name, "scope": scope},
+        json={"name": name, "scope_id": await scope_id(client, headers, scope)},
         headers=headers,
     )
     assert r.status_code == 201, r.text
     return r.json()["id"]
+
+
+async def ready_to_assign(
+    client: AsyncClient,
+    headers: dict[str, str],
+    budget_body: dict,
+    scope: str = PERSONAL,
+) -> int:
+    """One scope's Ready to Assign, out of an already-fetched budget response.
+
+    The response carries a row per scope keyed by id, so the name the test
+    reads in has to be resolved against the user's scopes.
+    """
+    wanted = await scope_id(client, headers, scope)
+    for row in budget_body["ready_to_assign"]:
+        if row["scope_id"] == wanted:
+            return row["ready_to_assign_cents"]
+    raise AssertionError(f"no ready_to_assign entry for scope {scope!r}")
 
 
 async def create_category(
@@ -130,3 +193,31 @@ async def create_category(
     r = await client.post("/api/categories", json=body, headers=headers)
     assert r.status_code == 201, r.text
     return r.json()["id"]
+
+
+async def list_transactions(
+    client: AsyncClient, headers: dict[str, str], **params
+) -> list[dict]:
+    """``GET /api/transactions``, unwrapping the ``{items, next_cursor}``
+    pagination envelope down to just the list most tests care about."""
+    r = await client.get("/api/transactions", params=params, headers=headers)
+    assert r.status_code == 200, r.text
+    return r.json()["items"]
+
+
+async def mark_as_bank_imported(txn_id: int) -> None:
+    """The API cannot create bank-imported rows, so give an existing one an external id."""
+    async for session in app.dependency_overrides[get_db]():
+        await session.execute(
+            update(Transaction)
+            .where(Transaction.id == txn_id)
+            .values(external_transaction_id=f"test:{txn_id}")
+        )
+        await session.commit()
+
+
+async def tombstoned_external_ids() -> set[str]:
+    async for session in app.dependency_overrides[get_db]():
+        result = await session.execute(select(DeletedExternalTransaction.external_transaction_id))
+        return set(result.scalars().all())
+    return set()

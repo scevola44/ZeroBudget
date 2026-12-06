@@ -10,6 +10,9 @@ Consequences, by design:
 - No deletion detection: a transaction removed at the bank stays in ZeroBudget.
 - "Modified" means a re-fetched row whose date/amount changed; user-owned
   fields (category, memo, payee once set) are never touched.
+- A transaction the user deleted in ZeroBudget is never re-imported: deleting
+  it leaves a ``DeletedExternalTransaction`` tombstone behind, keyed on the
+  same ``external_transaction_id``, which this module checks before inserting.
 """
 
 from __future__ import annotations
@@ -24,15 +27,29 @@ from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.config import Settings, get_settings
-from app.models import Account, BankConnection, SyncRun, Transaction
+from app.models import (
+    Account,
+    BankConnection,
+    Category,
+    CategoryGroup,
+    DeletedExternalTransaction,
+    Payee,
+    PayeeCategoryRule,
+    SyncRun,
+    Transaction,
+)
 from app.services.bank_amount import (
     NonEurCurrencyError,
     bank_amount_to_cents,
     bank_balance_amount_to_cents,
 )
 from app.services.banking_client import BankingClient, BankingError
+from app.services.category_suggest import PayeeHistoryRow, suggest_categories
 from app.services.encryption import decrypt
+from app.services.payee_rules import CategoryRule, match_rule
+from app.services.payees import resolve_payee
 from app.services.synthetic_payees import OPENING_BALANCE_PAYEE
+from app.services.transfer_candidate_store import sync_candidates_for
 
 logger = logging.getLogger(__name__)
 
@@ -64,6 +81,8 @@ class SyncSummary:
     skipped_non_eur: int = 0
     skipped_unknown_account: int = 0
     skipped_unparseable_date: int = 0
+    # A row the user deliberately deleted; see the module docstring.
+    skipped_deleted: int = 0
     error_code: str | None = None
     # Account IDs that have fresh data — the router can use this to hint
     # cache invalidation on the frontend.
@@ -153,6 +172,16 @@ def select_balance(balances: list[dict[str, Any]]) -> dict[str, Any] | None:
     return balances[0] if balances else None
 
 
+async def _is_deleted(db: AsyncSession, external_id: str) -> bool:
+    return (
+        await db.scalar(
+            select(DeletedExternalTransaction.id).where(
+                DeletedExternalTransaction.external_transaction_id == external_id
+            )
+        )
+    ) is not None
+
+
 async def _import_opening_balance(
     db: AsyncSession,
     connection: BankConnection,
@@ -178,6 +207,8 @@ async def _import_opening_balance(
         )
     ).scalar_one_or_none()
     if existing is not None:
+        return
+    if await _is_deleted(db, external_id):
         return
 
     try:
@@ -212,13 +243,16 @@ async def _import_opening_balance(
     if delta == 0:
         return
 
+    payee = await resolve_payee(db, connection.user_id, OPENING_BALANCE_PAYEE)
     db.add(
         Transaction(
             user_id=connection.user_id,
             account_id=account.id,
             # Sorts before every transaction imported by this sync's window.
             date=date_from - timedelta(days=1),
-            payee=OPENING_BALANCE_PAYEE,
+            # Written unattended by the sync, not confirmed by the user yet.
+            cleared=False,
+            payee_id=payee.id if payee is not None else None,
             memo=(
                 "Balance imported from the bank on connection; covers transactions "
                 "older than the sync window."
@@ -227,6 +261,74 @@ async def _import_opening_balance(
             external_transaction_id=external_id,
         )
     )
+
+
+async def _keep_transfer_peer_consistent(
+    db: AsyncSession, user_id: int, leg: Transaction
+) -> None:
+    """Reconcile a transfer's other leg after the bank changed ``leg``'s amount.
+
+    The legs must stay equal and opposite. A manually entered peer just follows
+    the bank. A bank-imported peer has an amount of its own that we can't
+    rewrite, so the pair is unlinked instead and left for the user to re-link.
+    """
+    peer = await db.get(Transaction, leg.transfer_peer_id)
+    if peer is None:
+        return
+    if not peer.is_bank_imported:
+        peer.amount_cents = -leg.amount_cents
+        return
+    leg.transfer_peer_id = None
+    peer.transfer_peer_id = None
+    await db.flush()
+    await sync_candidates_for(db, user_id, peer.id)
+
+
+async def _load_category_rules(db: AsyncSession, user_id: int) -> list[CategoryRule]:
+    result = await db.execute(
+        select(PayeeCategoryRule)
+        .where(PayeeCategoryRule.user_id == user_id)
+        .order_by(PayeeCategoryRule.sort_order, PayeeCategoryRule.id)
+    )
+    return [
+        CategoryRule(id=r.id, category_id=r.category_id, contains_text=r.contains_text)
+        for r in result.scalars().all()
+    ]
+
+
+async def _load_category_scope_ids(db: AsyncSession, user_id: int) -> dict[int, int]:
+    result = await db.execute(
+        select(Category.id, CategoryGroup.scope_id)
+        .join(CategoryGroup, Category.group_id == CategoryGroup.id)
+        .where(Category.user_id == user_id)
+    )
+    return dict(result.all())
+
+
+async def _load_payee_history_by_scope(
+    db: AsyncSession, user_id: int, category_scope_id: dict[int, int]
+) -> dict[int, list[PayeeHistoryRow]]:
+    """Every categorized transaction's (payee, category, date), grouped by the
+    scope its category belongs to — the same grouping ``suggest_categories``
+    needs to stay within the account it's proposing a category for.
+    """
+    result = await db.execute(
+        select(Transaction.id, Payee.name, Transaction.category_id, Transaction.date)
+        .join(Payee, Transaction.payee_id == Payee.id)
+        .where(
+            Transaction.user_id == user_id,
+            Transaction.category_id.is_not(None),
+        )
+    )
+    by_scope: dict[int, list[PayeeHistoryRow]] = {}
+    for row in result.all():
+        scope_id = category_scope_id.get(row.category_id)
+        if scope_id is None:
+            continue
+        by_scope.setdefault(scope_id, []).append(
+            PayeeHistoryRow(id=row.id, payee=row.name, category_id=row.category_id, date=row.date)
+        )
+    return by_scope
 
 
 async def sync_connection(
@@ -260,8 +362,14 @@ async def sync_connection(
         )
 
     is_first_sync = connection.last_synced_at is None
-    window_days = settings.sync_first_fetch_days if is_first_sync else settings.sync_fetch_days
-    date_from = date.today() - timedelta(days=window_days)
+    # First sync starts at the current calendar month so a newly linked
+    # account lands in the budget ready to categorize against this month,
+    # instead of dumping months of already-elapsed history on the user.
+    date_from = (
+        date.today().replace(day=1)
+        if is_first_sync
+        else date.today() - timedelta(days=settings.sync_fetch_days)
+    )
 
     account_rows = (
         (
@@ -273,6 +381,9 @@ async def sync_connection(
         .all()
     )
     touched: set[int] = set()
+    rules = await _load_category_rules(db, connection.user_id)
+    category_scope_id = await _load_category_scope_ids(db, connection.user_id)
+    history_by_scope = await _load_payee_history_by_scope(db, connection.user_id, category_scope_id)
 
     for account in account_rows:
         if not account.bank_account_uid:
@@ -319,24 +430,56 @@ async def sync_connection(
             ).scalar_one_or_none()
 
             if existing is None:
-                db.add(
-                    Transaction(
-                        user_id=connection.user_id,
-                        account_id=account.id,
-                        date=txn_date,
-                        payee=_payee(txn),
-                        memo="",
-                        amount_cents=amount_cents,
-                        external_transaction_id=external_id,
+                if await _is_deleted(db, external_id):
+                    summary.skipped_deleted += 1
+                    continue
+                payee_text = _payee(txn)
+                payee = await resolve_payee(db, connection.user_id, payee_text)
+                # Silently skip rather than error: this runs unattended, and a
+                # rule matched to a category outside this account's scope would
+                # be rejected by _enforce_scope_match if entered by hand — here
+                # there's no user to ask, so it's left uncategorized instead.
+                matched_category_id = match_rule(payee_text, rules)
+                if (
+                    matched_category_id is not None
+                    and category_scope_id.get(matched_category_id) != account.scope_id
+                ):
+                    matched_category_id = None
+                # No rule fired — fall back to how this payee (or one enough
+                # like it) has been categorized before. Still unattended, so
+                # cleared stays False either way.
+                if matched_category_id is None:
+                    suggested = suggest_categories(
+                        payee_text, history_by_scope.get(account.scope_id, [])
                     )
+                    if suggested:
+                        matched_category_id = suggested[0]
+                new_txn = Transaction(
+                    user_id=connection.user_id,
+                    account_id=account.id,
+                    category_id=matched_category_id,
+                    # Possibly rule- or history-matched, not user-confirmed.
+                    cleared=False,
+                    date=txn_date,
+                    payee_id=payee.id if payee is not None else None,
+                    memo="",
+                    amount_cents=amount_cents,
+                    external_transaction_id=external_id,
                 )
+                db.add(new_txn)
+                await db.flush()  # new_txn.id, needed by sync_candidates_for
+                await sync_candidates_for(db, connection.user_id, new_txn.id)
                 summary.added += 1
                 touched.add(account.id)
             elif existing.date != txn_date or existing.amount_cents != amount_cents:
-                # Preserve user-owned fields (category_id, memo, payee).
+                # Preserve user-owned fields (category_id, memo, payee_id).
                 # Update only what the bank authoritatively owns.
+                amount_changed = existing.amount_cents != amount_cents
                 existing.date = txn_date
                 existing.amount_cents = amount_cents
+                if amount_changed and existing.transfer_peer_id is not None:
+                    await _keep_transfer_peer_consistent(db, connection.user_id, existing)
+                await sync_candidates_for(db, connection.user_id, existing.id)
                 summary.modified += 1
                 touched.add(existing.account_id)
 
